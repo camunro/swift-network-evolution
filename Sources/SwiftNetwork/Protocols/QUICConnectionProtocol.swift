@@ -225,6 +225,39 @@ public struct QUICConnectionProtocol: NetworkProtocol {
             set { self._pathRecoveryTimeout = newValue }
         }
 
+        internal var _multipathService: Parameters.MultipathServiceType?
+        public var multipathService: Parameters.MultipathServiceType? {
+            get { self._multipathService }
+            set { self._multipathService = newValue }
+        }
+
+        internal var _migrationPTOThreshold: Int = QUICPreferences.shared.migrationPTOThreshold
+        public var migrationPTOThreshold: Int {
+            get { self._migrationPTOThreshold }
+            set { self._migrationPTOThreshold = max(1, newValue) }
+        }
+
+        internal var _migrationKeepaliveThreshold: Int = QUICPreferences.shared.migrationKeepaliveThreshold
+        public var migrationKeepaliveThreshold: Int {
+            get { self._migrationKeepaliveThreshold }
+            set { self._migrationKeepaliveThreshold = max(1, newValue) }
+        }
+
+        internal var _fallbackThreshold: NetworkDuration = QUICPreferences.shared.migrationFallbackThreshold
+        /// How slow the path's round trip has to be before the connection moves to a path the system advises falling
+        /// back to. A fallback that is preferred, or a path with worse link quality, does not wait for it.
+        public var fallbackThreshold: NetworkDuration {
+            get { self._fallbackThreshold }
+            set { self._fallbackThreshold = max(.zero, newValue) }
+        }
+
+        internal var _ignoreLinkQuality = QUICPreferences.shared.migrationIgnoreLinkQuality
+        /// Whether the link quality of the paths is left out of the decision to fall back.
+        public var ignoreLinkQuality: Bool {
+            get { self._ignoreLinkQuality }
+            set { self._ignoreLinkQuality = newValue }
+        }
+
         #if !NETWORK_EMBEDDED
         internal var _trafficAnalysisDefenses = TrafficAnalysisDefenses()
         /// Padding and chaff for this connection. Off by default.
@@ -612,7 +645,13 @@ public struct QUICConnectionProtocol: NetworkProtocol {
                 && lhs.peerParametersOverriden == rhs.peerParametersOverriden
                 && lhs.probeSimultaneously == rhs.probeSimultaneously
                 && lhs.phoneCallRelayOptimization == rhs.phoneCallRelayOptimization
-                && lhs.ignorePathErrors == rhs.ignorePathErrors && lhs.setupPlaceholder == rhs.setupPlaceholder
+                && lhs.ignorePathErrors == rhs.ignorePathErrors
+                && lhs.multipathService == rhs.multipathService
+                && lhs.migrationPTOThreshold == rhs.migrationPTOThreshold
+                && lhs.migrationKeepaliveThreshold == rhs.migrationKeepaliveThreshold
+                && lhs.fallbackThreshold == rhs.fallbackThreshold
+                && lhs.ignoreLinkQuality == rhs.ignoreLinkQuality
+                && lhs.setupPlaceholder == rhs.setupPlaceholder
                 && lhs.pathRecoveryTimeout == rhs.pathRecoveryTimeout
                 && lhs.disableAutomaticNewConnectionIDs == rhs.disableAutomaticNewConnectionIDs
                 && lhs.testSendingShortPackets == rhs.testSendingShortPackets

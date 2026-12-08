@@ -279,7 +279,8 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
     private(set) var ecn: ECN
     var recovery: Recovery
     // Replaced in `setup` once the connection knows whether it is a server.
-    private(set) var migration = Migration(isServer: false)
+    var migration = Migration(isServer: false)
+
     // The path whose received datagrams are being handled. Handling them uses the path and its
     // receive queue throughout, so tearing it down waits until they all have been.
     var receivingPathID: MultiplexingPathIdentifier?
@@ -615,7 +616,6 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
         self.privateStorage.setupFlowRegistration(path)
         #endif
         self.isServer = parameters?.isServer ?? false
-        self.migration = Migration(isServer: isServer)
         self.logPrefixer.log.logPrefix = self.log.logPrefix
         self.initialInterface = path?.directInterface ?? nil
         self.logPrefixer.logIDString = ""
@@ -643,6 +643,8 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
                 in: &eventContext
             ) { firedAt, timerState in
                 self.fireRecoveryTimer(at: firedAt, in: &timerState)
+                // A probe timeout can have made a path lossy, which the strategy hears of now that no path is borrowed
+                self.runQueuedMigrationEvents(in: &timerState)
                 if self.recovery.ptoLimitReached, !self.state.isTerminal {
                     self.errorToReport = .posix(ETIMEDOUT)
                     self.close(with: .noError, "PTO limit reached", in: &timerState)
@@ -694,6 +696,9 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             }
         }
 
+        // What the options say about how to migrate, which is known only once they are read
+        var multipathService = Parameters.MultipathServiceType.handover
+        var probeSimultaneously = false
         if let parameters,
             let quicOptions = quicOptions(from: parameters, for: .allFlows),
             let protocolOptions = quicOptions.perProtocolOptions
@@ -737,6 +742,13 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             }
             maxPTODuration = quicConnectionOptions.maxPTODuration
             pathRecoveryTimeout = quicConnectionOptions.pathRecoveryTimeout
+
+            multipathService = quicConnectionOptions.multipathService ?? .handover
+            probeSimultaneously = quicConnectionOptions.probeSimultaneously
+            migration.fallbackThreshold = quicConnectionOptions.fallbackThreshold
+            migration.ignoreLinkQuality = quicConnectionOptions.ignoreLinkQuality
+            migration.ptoThreshold = quicConnectionOptions.migrationPTOThreshold
+            migration.keepaliveThreshold = quicConnectionOptions.migrationKeepaliveThreshold
 
             allowPMTUD = quicConnectionOptions.pmtud
             pmtudIgnoreCost = quicConnectionOptions.pmtudIgnoreCost
@@ -815,6 +827,12 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             }
             #endif
         }
+
+        migration.strategy = Migration.strategy(
+            isServer: isServer,
+            multipathService: multipathService,
+            probeSimultaneously: probeSimultaneously
+        )
         #if QlogOutput
         // There are 2 ways to setup a Qlog directory, one through the configuration and one through Preferences
         if qlogConfiguration == nil && QUICPreferences.shared.quiclogDirectory != "" {
@@ -3652,7 +3670,7 @@ public final class QUICConnection: ManyToManyApplicationStreamProtocol,
             }
             // Keepalive packets ignore the congestion window.
             sendFrames(ignoreCongestionWindow: true, in: &eventContext)
-            migration.checkForKeepaliveLoss(outstandingCount: unackedKeepaliveCount)
+            keepaliveOutstandingChanged(in: &eventContext)
         } else if let keepaliveTimerID = keepaliveTimerID {
             // A packet arrived within the interval, e.g. the delayed ACK of the previous PING, so
             // the next keep-alive still due.
@@ -7782,7 +7800,7 @@ extension QUICConnection {
             unackedKeepaliveCount -= 1
         }
         log.info("Keep-alive packet acknowledged with \(unackedKeepaliveCount) outstanding")
-        migration.checkForKeepaliveLoss(outstandingCount: unackedKeepaliveCount)
+        keepaliveAcknowledged()
     }
 
     func acknowledgedResetStream(id: UInt64, in eventContext: inout NetworkContext.EventContext) {

@@ -13,29 +13,99 @@
 //===----------------------------------------------------------------------===//
 
 #if !NETWORK_NO_SWIFT_QUIC
+
+// Advice around when to fall back between interfaces based on quality
+@_spi(ProtocolProvider)
+@available(Network 0.1.0, *)
+public struct FallbackAdvice: Equatable, Sendable {
+    // The interface to move to. Nil withdraws the advice.
+    public var interface: Interface?
+    public var shouldFallback: Bool
+    // Weak advice only starts looking at whether the current path works; it does not move the connection.
+    public var isWeak: Bool
+    // The system wants the move whatever the current path looks like.
+    public var isPreferred: Bool
+
+    public init(interface: Interface?, shouldFallback: Bool, isWeak: Bool = false, isPreferred: Bool = false) {
+        self.interface = interface
+        self.shouldFallback = shouldFallback
+        self.isWeak = isWeak
+        self.isPreferred = isPreferred
+    }
+}
+
 @available(Network 0.1.0, *)
 struct Migration: ~Copyable {
     static let defaultMigrationVersion = 9
     static let defaultPTOThreshold = 3
     static let defaultKeepaliveThreshold = 2
+    static let defaultFallbackThresholdMilliseconds = 100
+    static let defaultFallbackThreshold: NetworkDuration = .milliseconds(defaultFallbackThresholdMilliseconds)
 
     var timerID: Timer.TimerID?
     var pathRecoveryTimerID: Timer.TimerID?
 
     var primaryPathID: MultiplexingPathIdentifier = .none
 
-    let strategy: MigrationStrategy
+    // What decides where the connection goes when its paths change. A client whose multipath service does not
+    // migrate has none.
+    var strategy: MigrationStrategy?
 
-    init(isServer: Bool) {
-        if isServer {
-            self.init(strategy: .followPeer(FollowPeerStrategy()))
-        } else {
-            self.init(strategy: .followPrimary(FollowPrimaryStrategy()))
-        }
+    // The system's latest advice about falling back, kept so a path that arrives after it is advised on.
+    var fallbackAdvice: FallbackAdvice?
+    // A fallback is waiting for the current path to get poor enough, or for the fallback to prove better.
+    var needsFallbackEvaluation = false
+    var fallbackThreshold = Migration.defaultFallbackThreshold
+    var ignoreLinkQuality = false
+
+    // The connection has no path it can use and has said so; set again when it has one.
+    var notifiedLostPath = false
+
+    // Interactive connections treat a path as lossy at this many consecutive probe timeouts, or this many
+    // unanswered keep-alives.
+    var ptoThreshold = Migration.defaultPTOThreshold
+    var keepaliveThreshold = Migration.defaultKeepaliveThreshold
+    // The current path's keep-alives were answered while it was borrowed, so whether it is lossy is looked at again
+    var lossinessRefreshPending = false
+
+    init(
+        isServer: Bool,
+        multipathService: Parameters.MultipathServiceType = .handover,
+        probeSimultaneously: Bool = false
+    ) {
+        self.init(
+            strategy: Self.strategy(
+                isServer: isServer,
+                multipathService: multipathService,
+                probeSimultaneously: probeSimultaneously
+            )
+        )
     }
 
-    init(strategy: MigrationStrategy) {
+    init(strategy: MigrationStrategy?) {
         self.strategy = strategy
+    }
+
+    // A server follows its peer whatever the multipath service is. A client follows the best path its service
+    // allows, or does not migrate when the service is disabled.
+    static func strategy(
+        isServer: Bool,
+        multipathService: Parameters.MultipathServiceType,
+        probeSimultaneously: Bool
+    ) -> MigrationStrategy? {
+        if isServer {
+            return .followPeer(FollowPeerStrategy())
+        }
+        return FollowPriorityStrategy(service: multipathService, probeSimultaneously: probeSimultaneously)
+            .map { .followPriority($0) }
+    }
+
+    // What the client's multipath service lets it do, if it migrates at all.
+    var priorityPolicy: FollowPriorityStrategy.Policy? {
+        if case .followPriority(let strategy) = strategy {
+            return strategy.policy
+        }
+        return nil
     }
 
     // Where the peer sent its highest-numbered non-probing packet.
@@ -252,8 +322,17 @@ struct Migration: ~Copyable {
         guard
             let candidate = connection.withPath(
                 pathID,
-                { (path: inout QUICPath) -> (isValidated: Bool, isProbing: Bool, local: Endpoint?, remote: Endpoint?) in
-                    (path.isValidated, path.isProbing, path.localEndpoint, path.remoteEndpoint)
+                {
+                    (
+                        path: inout QUICPath
+                    ) -> (
+                        isValidated: Bool, isProbing: Bool, local: Endpoint?, remote: Endpoint?,
+                        isFallback: Bool, interface: Interface?
+                    ) in
+                    (
+                        path.isValidated, path.isProbing, path.localEndpoint, path.remoteEndpoint, path.isFallback,
+                        path.interface
+                    )
                 }
             )
         else {
@@ -340,10 +419,6 @@ struct Migration: ~Copyable {
     func addPreferredAddress(_ preferredAddress: PreferredAddress) {
         // TODO: pending preferred address migration support
     }
-
-    func checkForKeepaliveLoss(outstandingCount: Int) {
-        // TODO: pending keepalive loss detection for migration
-    }
 }
 
 /// What waits for the frames of a packet to have been processed.
@@ -406,7 +481,9 @@ extension QUICPath {
             identifier: pathIdentifier,
             state: state,
             isPrimary: pathIsPrimary,
-            priority: priority
+            priority: priority,
+            isLossy: isLossy,
+            isFallback: isFallback
         )
     }
 }
@@ -448,8 +525,8 @@ extension QUICConnection {
                     // Set before `set()`, which creates the pacer based on `pacePackets`.
                     path.pacePackets = pacingEnabled
                     path.set(
-                        interface: nil,
-                        priority: 0,
+                        interface: pathProperties.interface,
+                        priority: pathProperties.priority,
                         isInitial: false,
                         inheriting: QUICPath.Inheritance(
                             remoteMaxAckDelay: inheritedRemoteMaxAckDelay,
@@ -472,7 +549,6 @@ extension QUICConnection {
             log.fault("Path \(pathID.description) is busy or gone, dropping path event \(event)")
             return
         }
-
         logExistingPaths()
 
         // Notify the stack about a path change event
@@ -498,6 +574,10 @@ extension QUICConnection {
             events.append(.pathChanged(pathID))
         }
         runMigrationStrategy(events: events, in: &eventContext)
+
+        if case .available = event {
+            applyStoredFallbackAdvice(toPath: pathID, in: &eventContext)
+        }
     }
 
     func logExistingPaths() {
@@ -525,6 +605,7 @@ extension QUICConnection {
         return MigrationContext(
             currentPath: currentSnapshot,
             otherPaths: otherPaths,
+            connectionIsIdle: isIdleForMigration,
             peerPathID: migration.peerPathID
         )
     }
@@ -549,7 +630,7 @@ extension QUICConnection {
             }
             let wasCurrent = oldPath.identifier == before.currentPathID
             let isCurrent = newPath.identifier == after.currentPathID
-            if newPath.state != oldPath.state || wasCurrent != isCurrent {
+            if newPath != oldPath || wasCurrent != isCurrent {
                 events.append(.pathChanged(oldPath.identifier))
             }
         }
@@ -584,10 +665,12 @@ extension QUICConnection {
             tearDownUnusablePaths(in: &eventContext)
         }
         migration.evaluatePathRecoveryTimer(connection: self, in: &eventContext)
+        evaluateViability(in: &eventContext)
     }
 
     // Called once a packet's frames have been handled.
     func finishHandlingPacket(in eventContext: inout NetworkContext.EventContext) {
+        refreshPendingLossiness()
         // Nearly every packet has nothing waiting, which this finds in one look at the state
         guard let work = migrationWork.finishPacket() else { return }
         if !work.events.isEmpty {
@@ -622,6 +705,7 @@ extension QUICConnection {
         events: [MigrationEvent],
         in eventContext: inout NetworkContext.EventContext
     ) {
+        guard let strategy = migration.strategy else { return }
         var events = events
         var remainingEvents = Self.maximumMigrationEvents
         while !events.isEmpty {
@@ -637,7 +721,7 @@ extension QUICConnection {
             guard let context = migrationContext(currentPathID: currentPathID) else {
                 return
             }
-            for decision in migration.strategy.pathEvent(event, now: now, context: context) {
+            for decision in strategy.pathEvent(event, now: now, context: context) {
                 let before = migrationPathStates
                 apply(decision, in: &eventContext)
                 events += migrationEvents(since: before)
@@ -688,6 +772,12 @@ extension QUICConnection {
                 path.isValidated || (isServer && path.isProbing)
             }
             guard isEligible == true, pathID != currentPathID else { return }
+            if withPath(pathID, { (path: inout QUICPath) in path.isFallback }) == true, !fallbackIsBetter(pathID) {
+                // Stay put; the round trip times are looked at again as acknowledgements come in
+                log.debug("Fallback path \(pathID.description) is not better than the current path yet")
+                migration.needsFallbackEvaluation = true
+                return
+            }
             migration.migrate(to: pathID, connection: self, in: &eventContext)
             sendFrames(on: pathID, in: &eventContext)
         case .tearDown(let pathID):
@@ -759,4 +849,312 @@ extension QUICConnection {
         runMigrationStrategy(events: events, in: &eventContext)
     }
 }
+// MARK: - Loss, fallback and having no path
+
+@available(Network 0.1.0, *)
+extension QUICConnection {
+    // Whether nothing is in flight, as the current path last reported to the stack. A path that no data needs yet can
+    // wait to be validated until there is some.
+    var isIdleForMigration: Bool {
+        withCurrentPath { (path: inout QUICPath) in path.reportedIdleEvent } ?? false
+    }
+
+    // Holds events for the strategy until the packet being handled is, or the work that borrowed a path is done.
+    private func queueMigrationEvents(_ events: [MigrationEvent]) {
+        for event in events where !migrationWork.pendingMigrationEvents.contains(event) {
+            migrationWork.pendingMigrationEvents.append(event)
+        }
+    }
+
+    // Runs the events that were held, once nothing is being handled or borrowed.
+    func runQueuedMigrationEvents(in eventContext: inout NetworkContext.EventContext) {
+        refreshPendingLossiness()
+        guard !migrationWork.isHandlingPacket, !migrationWork.pendingMigrationEvents.isEmpty else { return }
+        let events = migrationWork.pendingMigrationEvents
+        migrationWork.pendingMigrationEvents.removeAll()
+        runMigrationStrategy(events: events, in: &eventContext)
+    }
+
+    // MARK: Loss
+
+    // Recomputes whether `path` is lossy: too many probe timeouts in a row, or, for the current path, too many
+    // keep-alives that the peer has not answered. Only an interactive client treats loss as a reason to move.
+    // Returns whether it changed.
+    private func refreshLossiness(of path: inout QUICPath) -> Bool {
+        let lossy =
+            migration.priorityPolicy?.movesOffLossyPaths == true && !isServer
+            && (path.recoveryState.PTOCount >= migration.ptoThreshold
+                || (path.pathIdentifier == currentPathID && unackedKeepaliveCount >= migration.keepaliveThreshold))
+        guard path.isLossy != lossy else {
+            return false
+        }
+        log.info("Path \(path.pathIdentifier) is \(lossy ? "now" : "no longer") lossy")
+        path.isLossy = lossy
+        return true
+    }
+
+    private func lossinessEvents(for pathID: MultiplexingPathIdentifier) -> [MigrationEvent] {
+        var events: [MigrationEvent] = [.pathChanged(pathID)]
+        if let currentPathID, currentPathID != pathID {
+            events.append(.pathChanged(currentPathID))
+        }
+        return events
+    }
+
+    // The probe timeout count of `path` changed, while the path was borrowed for the timeout. The strategy runs once
+    // the work is done and the paths are back.
+    func noteProbeTimeoutCountChanged(on path: inout QUICPath) {
+        guard refreshLossiness(of: &path) else { return }
+        queueMigrationEvents(lossinessEvents(for: path.pathIdentifier))
+    }
+
+    // The probe timeout count of `path` was reset, so a path that was lossy for it is not any more. Every reset of the
+    // count goes through here.
+    func noteProbeTimeoutCountReset(on path: inout QUICPath) {
+        noteProbeTimeoutCountChanged(on: &path)
+    }
+
+    private func refreshCurrentPathLossiness() {
+        guard let currentPathID else { return }
+        let changed = withCurrentPath { (path: inout QUICPath) in refreshLossiness(of: &path) }
+        if changed == nil {
+            // The path is being worked on; it is looked at again when the work is done
+            migration.lossinessRefreshPending = true
+        } else if changed == true {
+            queueMigrationEvents(lossinessEvents(for: currentPathID))
+        }
+    }
+
+    func refreshPendingLossiness() {
+        guard migration.lossinessRefreshPending else { return }
+        migration.lossinessRefreshPending = false
+        refreshCurrentPathLossiness()
+    }
+
+    // A keep-alive was sent, which the current path has to be answered for.
+    func keepaliveOutstandingChanged(in eventContext: inout NetworkContext.EventContext) {
+        refreshCurrentPathLossiness()
+        runQueuedMigrationEvents(in: &eventContext)
+    }
+
+    // A keep-alive was acknowledged.
+    func keepaliveAcknowledged() {
+        refreshCurrentPathLossiness()
+    }
+
+    // MARK: Fallback
+
+    // The system's advice about falling back changed. A path through the advised interface becomes a candidate to
+    // move to now if the current path is poor (slow, or with worse link quality) or the advice is preferred. If it
+    // is not poor yet, the move waits until the round trip time says it is.
+    public func handleFallbackChanged(_ advice: FallbackAdvice, in eventContext: inout NetworkContext.EventContext) {
+        guard !isServer, migration.priorityPolicy != nil, !state.isTerminal, currentPathID != nil else {
+            return
+        }
+        log.info(
+            "Fallback advice changed: \(advice.interface?.description ?? "none"), should \(advice.shouldFallback), weak \(advice.isWeak), preferred \(advice.isPreferred)"
+        )
+        migration.fallbackAdvice = advice
+        applyFallbackAdvice(advice, in: &eventContext)
+    }
+
+    private func applyFallbackAdvice(_ advice: FallbackAdvice, in eventContext: inout NetworkContext.EventContext) {
+        let before = migrationPathStates
+        guard advice.interface != nil, advice.shouldFallback else {
+            clearFallback()
+            runMigrationStrategyForAllPaths(in: &eventContext)
+            return
+        }
+        if advice.isWeak {
+            // Not a reason to move, but a reason to find out whether the current path is working: an ack-eliciting packet
+            // starts loss detection.
+            clearFallback()
+            if let currentPathID, !applicationPendingItems.hasAckElicitingPendingItems {
+                withPendingItems(for: .applicationData) {
+                    $0.ping = true
+                }
+                sendFrames(on: currentPathID, in: &eventContext)
+            }
+            runMigrationStrategyForAllPaths(in: &eventContext)
+            return
+        }
+        // Advice about another interface than before withdraws the flags it set on the paths it was about
+        clearFallback()
+        guard let targetID = fallbackPath(for: advice) else {
+            // The path is not here yet; `fallbackAdvice` is applied when it is.
+            runMigrationStrategyForAllPaths(in: &eventContext)
+            return
+        }
+        if shouldEnterFallbackNow(targetID, advice: advice) {
+            enterFallback(targetID)
+        } else {
+            _ = withPath(targetID) { (path: inout QUICPath) in
+                path.isFallback = false
+                path.pendingFallback = true
+            }
+            migration.needsFallbackEvaluation = true
+        }
+        var events = migrationEvents(since: before)
+        events.append(.pathChanged(targetID))
+        runMigrationStrategy(events: events, in: &eventContext)
+    }
+
+    private func clearFallback() {
+        migration.needsFallbackEvaluation = false
+        forEachPathIdentifier { pathID in
+            _ = withPath(pathID) { (path: inout QUICPath) in
+                path.isFallback = false
+                path.pendingFallback = false
+            }
+            return true
+        }
+    }
+
+    private func enterFallback(_ pathID: MultiplexingPathIdentifier) {
+        log.info("Falling back to path \(pathID)")
+        _ = withPath(pathID) { (path: inout QUICPath) in
+            path.pendingFallback = false
+            path.isFallback = true
+        }
+        migration.needsFallbackEvaluation = true
+    }
+
+    // The path the advice is about, which is not the one in use.
+    private func fallbackPath(for advice: FallbackAdvice) -> MultiplexingPathIdentifier? {
+        guard let interface = advice.interface else { return nil }
+        var found: MultiplexingPathIdentifier?
+        let currentPathID = self.currentPathID
+        forEachPathIdentifier { pathID in
+            guard found == nil, pathID != currentPathID else { return true }
+            let matches = withPath(pathID) { (path: inout QUICPath) in
+                !path.state.isUnusable && path.interface?.index == interface.index
+            }
+            if matches == true {
+                found = pathID
+            }
+            return true
+        }
+        return found
+    }
+
+    private func shouldEnterFallbackNow(_ targetID: MultiplexingPathIdentifier, advice: FallbackAdvice) -> Bool {
+        if advice.isPreferred {
+            return true
+        }
+        guard
+            let current = withCurrentPath({ (path: inout QUICPath) in (path.rtt.smoothedRTT, path.interface) })
+        else {
+            return true
+        }
+        if current.0 >= migration.fallbackThreshold {
+            return true
+        }
+        if !migration.ignoreLinkQuality, current.1?.details.linkQuality == .minimal {
+            let targetInterface = withPath(targetID) { (path: inout QUICPath) in path.interface }
+            if targetInterface??.details.linkQuality != .minimal {
+                return true
+            }
+        }
+        return false
+    }
+
+    // A path just became available. If the system already advised falling back to its interface, it is told.
+    private func applyStoredFallbackAdvice(
+        toPath pathID: MultiplexingPathIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        guard let advice = migration.fallbackAdvice, advice.shouldFallback, !advice.isWeak,
+            let interface = advice.interface
+        else {
+            return
+        }
+        let isAdvisedPath = withPath(pathID) { (path: inout QUICPath) in
+            (path.state == .routeAvailable || path.state == .routeEstablished)
+                && path.interface?.index == interface.index
+        }
+        guard isAdvisedPath == true else { return }
+        applyFallbackAdvice(advice, in: &eventContext)
+    }
+
+    // Whether moving to the fallback path is an improvement: the current path is failing, the system insists, or the
+    // fallback is quicker.
+    func fallbackIsBetter(_ pathID: MultiplexingPathIdentifier) -> Bool {
+        if migration.fallbackAdvice?.isPreferred == true {
+            return true
+        }
+        guard
+            let current = withCurrentPath({ (path: inout QUICPath) in
+                (path.recoveryState.PTOCount, path.rtt.smoothedRTT)
+            })
+        else {
+            return true
+        }
+        if current.0 > migration.ptoThreshold {
+            return true
+        }
+        let candidateRTT = withPath(pathID) { (path: inout QUICPath) in path.rtt.smoothedRTT }
+        return candidateRTT.map { $0 < current.1 } ?? false
+    }
+
+    // The current path's round trip time was updated, while an acknowledgement was handled. A fallback that was
+    // waiting for the path to get slow can go ahead, and one that was not better yet may be now.
+    func checkFallbackRTT() {
+        guard migration.needsFallbackEvaluation, let advice = migration.fallbackAdvice, let currentPathID else {
+            return
+        }
+        var candidates: [MultiplexingPathIdentifier] = []
+        forEachPathIdentifier { pathID in
+            guard pathID != currentPathID else { return true }
+            let isCandidate = withPath(pathID) { (path: inout QUICPath) in path.pendingFallback || path.isFallback }
+            if isCandidate == true {
+                candidates.append(pathID)
+            }
+            return true
+        }
+        guard !candidates.isEmpty else {
+            migration.needsFallbackEvaluation = false
+            return
+        }
+        var events: [MigrationEvent] = []
+        for pathID in candidates {
+            let isPending = withPath(pathID) { (path: inout QUICPath) in path.pendingFallback } == true
+            if isPending, shouldEnterFallbackNow(pathID, advice: advice) {
+                enterFallback(pathID)
+            }
+            events.append(.pathChanged(pathID))
+        }
+        queueMigrationEvents(events)
+    }
+
+    // MARK: Having no path
+
+    // A client that has lost its path and has no other to move to tells the stack it is not viable. It tells the stack
+    // again when there is a path. Closing the connection after a while is the path recovery timer's.
+    func evaluateViability(in eventContext: inout NetworkContext.EventContext) {
+        guard !isServer, !state.isTerminal, let currentPathID else {
+            return
+        }
+        var currentIsUnusable = false
+        var hasAlternative = false
+        applyToAllPaths { (path: borrowing QUICPath) in
+            if path.pathIdentifier == currentPathID {
+                currentIsUnusable = path.state.isUnusable
+            } else if !path.state.isUnusable {
+                hasAlternative = true
+            }
+        }
+        let lost = currentIsUnusable && !hasAlternative
+        guard lost != migration.notifiedLostPath else {
+            return
+        }
+        migration.notifiedLostPath = lost
+        log.notice("No viable path: \(lost)")
+        deliverNetworkProtocolEvent(
+            flow: .allFlows,
+            event: .viabilityChanged(isViable: !lost),
+            in: &eventContext
+        )
+    }
+}
+
 #endif

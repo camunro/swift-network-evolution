@@ -54,8 +54,17 @@ final class MigrationStrategyTests: XCTestCase {
     }
 
     func testMigrationPicksTheStrategyForItsRole() {
-        XCTAssertEqual(Migration(isServer: false).strategy, .followPrimary(FollowPrimaryStrategy()))
+        XCTAssertEqual(
+            Migration(isServer: false).strategy,
+            .followPriority(FollowPriorityStrategy(service: .handover)!)
+        )
         XCTAssertEqual(Migration(isServer: true).strategy, .followPeer(FollowPeerStrategy()))
+        // A server follows its peer whatever the service, and a client with no multipath service does not migrate
+        XCTAssertEqual(
+            Migration(isServer: true, multipathService: .disabled).strategy,
+            .followPeer(FollowPeerStrategy())
+        )
+        XCTAssertNil(Migration(isServer: false, multipathService: .disabled).strategy)
         XCTAssertEqual(
             Migration(strategy: .followPeer(FollowPeerStrategy())).strategy,
             .followPeer(FollowPeerStrategy())
@@ -469,6 +478,246 @@ final class MigrationStrategyTests: XCTestCase {
             decideByPriority(.pathChanged(Self.cell), current: wired, others: [wifi, best]),
             [.bringUp(Self.other)]
         )
+    }
+
+    // MARK: - Client: priority, loss, fallback
+
+    private func decideBest(
+        _ event: MigrationEvent,
+        current: PathSnapshot,
+        others: [PathSnapshot],
+        service: Parameters.MultipathServiceType = .handover,
+        probeSimultaneously: Bool = false,
+        connectionIsIdle: Bool = false
+    ) -> [MigrationDecision] {
+        let context = MigrationContext(
+            currentPath: current,
+            otherPaths: others,
+            connectionIsIdle: connectionIsIdle
+        )
+        let strategy = FollowPriorityStrategy(service: service, probeSimultaneously: probeSimultaneously)!
+        return strategy.pathEvent(event, now: .zero, context: context)
+    }
+
+    // A path with a higher priority wins over the primary one, which stops mattering.
+    func testClientMovesToAPathWithAHigherPriority() {
+        let wifi = PathSnapshot(identifier: Self.wifi, state: .validated, isPrimary: true)
+        let cell = PathSnapshot(identifier: Self.cell, state: .validated, priority: 10)
+        XCTAssertEqual(
+            decideBest(.pathChanged(Self.cell), current: wifi, others: [cell]),
+            [.migrateTo(Self.cell)]
+        )
+    }
+
+    func testClientBringsUpAPathWithAHigherPriorityThatIsNotPrimary() {
+        let wifi = PathSnapshot(identifier: Self.wifi, state: .validated, isPrimary: true)
+        let steps: [(state: QUICPathState, expected: [MigrationDecision])] = [
+            (.routeAvailable, [.bringUp(Self.cell)]),
+            (.routeEstablished, [.assignCID(Self.cell)]),
+            (.cidAssigned, [.probe(Self.cell)]),
+            (.validated, [.migrateTo(Self.cell)]),
+        ]
+        for step in steps {
+            let cell = PathSnapshot(identifier: Self.cell, state: step.state, priority: 10)
+            XCTAssertEqual(
+                decideBest(.pathChanged(Self.cell), current: wifi, others: [cell]),
+                step.expected,
+                "Higher priority path in \(step.state)"
+            )
+        }
+    }
+
+    // Aggregate, target based and pure handover services leave priority out of it.
+    func testClientStaysOnAPathWithAHigherPriorityWhenTheServiceIgnoresPriority() {
+        let wifi = PathSnapshot(identifier: Self.wifi, state: .validated, isPrimary: true)
+        let cell = PathSnapshot(identifier: Self.cell, state: .validated, priority: 10)
+        for service in [Parameters.MultipathServiceType.aggregate, .targetBased, .pureHandover] {
+            XCTAssertEqual(
+                decideBest(.pathChanged(Self.cell), current: wifi, others: [cell], service: service),
+                [],
+                "\(service)"
+            )
+        }
+    }
+
+    // Priorities stop the client following the primary path only while some path has one.
+    func testClientFollowsThePrimaryPathAgainWhenNoPathHasAPriority() {
+        let current = PathSnapshot(identifier: Self.cell, state: .validated, priority: 5)
+        let primary = PathSnapshot(identifier: Self.wifi, state: .validated, isPrimary: true)
+        XCTAssertEqual(decideBest(.pathChanged(Self.wifi), current: current, others: [primary]), [])
+
+        let noPriority = PathSnapshot(identifier: Self.cell, state: .validated)
+        XCTAssertEqual(
+            decideBest(.pathChanged(Self.wifi), current: noPriority, others: [primary]),
+            [.migrateTo(Self.wifi)]
+        )
+    }
+
+    func testClientPrefersTheHigherPriorityOfTwoCandidates() {
+        let wifi = PathSnapshot(identifier: Self.wifi, state: .routeUnavailable)
+        let cell = PathSnapshot(identifier: Self.cell, state: .validated, priority: 5)
+        let other = PathSnapshot(identifier: Self.other, state: .validated, priority: 9)
+        XCTAssertEqual(
+            decideBest(.pathChanged(Self.wifi), current: wifi, others: [cell, other]),
+            [.migrateTo(Self.other)]
+        )
+    }
+
+    // A path that is not primary is only brought up by an interactive connection, unless priorities say otherwise.
+    func testClientBringsUpANonPrimaryPathOnlyWhenInteractiveAndTheCurrentPathIsUnreliable() {
+        let lossyWifi = PathSnapshot(identifier: Self.wifi, state: .validated, isPrimary: true, isLossy: true)
+        let cell = PathSnapshot(identifier: Self.cell, state: .routeAvailable)
+        XCTAssertEqual(decideBest(.pathChanged(Self.cell), current: lossyWifi, others: [cell]), [])
+        XCTAssertEqual(
+            decideBest(.pathChanged(Self.cell), current: lossyWifi, others: [cell], service: .interactive),
+            [.bringUp(Self.cell)]
+        )
+    }
+
+    func testClientMovesOffALossyPathToAValidatedOne() {
+        let lossyWifi = PathSnapshot(identifier: Self.wifi, state: .validated, isPrimary: true, isLossy: true)
+        let cell = PathSnapshot(identifier: Self.cell, state: .validated)
+        XCTAssertEqual(
+            decideBest(.pathChanged(Self.wifi), current: lossyWifi, others: [cell], service: .interactive),
+            [.migrateTo(Self.cell)]
+        )
+    }
+
+    func testClientStaysOnALossyPathWhenTheOtherIsLossyToo() {
+        let lossyWifi = PathSnapshot(identifier: Self.wifi, state: .validated, isPrimary: true, isLossy: true)
+        let lossyCell = PathSnapshot(identifier: Self.cell, state: .validated, isLossy: true)
+        XCTAssertEqual(
+            decideBest(.pathChanged(Self.wifi), current: lossyWifi, others: [lossyCell], service: .interactive),
+            []
+        )
+    }
+
+    func testClientPrefersAPathThatIsNotLossyOverTheOtherOnesPriority() {
+        let wifi = PathSnapshot(identifier: Self.wifi, state: .routeUnavailable)
+        let lossyCell = PathSnapshot(identifier: Self.cell, state: .validated, priority: 9, isLossy: true)
+        let other = PathSnapshot(identifier: Self.other, state: .validated, priority: 1)
+        XCTAssertEqual(
+            decideBest(.pathChanged(Self.wifi), current: wifi, others: [lossyCell, other]),
+            [.migrateTo(Self.other)]
+        )
+    }
+
+    // A path nothing needs yet waits until the connection has data, or the current path stops working.
+    func testClientDelaysValidatingAPathUntilItIsNeeded() {
+        let wifi = PathSnapshot(identifier: Self.wifi, state: .validated, isPrimary: true)
+        let cell = PathSnapshot(identifier: Self.cell, state: .routeEstablished, priority: 0)
+        // Not better and not primary: never a candidate while the current path is fine
+        XCTAssertEqual(decideBest(.pathChanged(Self.cell), current: wifi, others: [cell], service: .interactive), [])
+
+        let primaryCell = PathSnapshot(identifier: Self.cell, state: .routeEstablished, isPrimary: true)
+        let idleWifi = PathSnapshot(identifier: Self.wifi, state: .validated)
+        XCTAssertEqual(
+            decideBest(.pathChanged(Self.cell), current: idleWifi, others: [primaryCell], connectionIsIdle: true),
+            []
+        )
+        XCTAssertEqual(
+            decideBest(.pathChanged(Self.cell), current: idleWifi, others: [primaryCell], connectionIsIdle: false),
+            [.assignCID(Self.cell)]
+        )
+        let lossyWifi = PathSnapshot(identifier: Self.wifi, state: .validated, isLossy: true)
+        XCTAssertEqual(
+            decideBest(.pathChanged(Self.cell), current: lossyWifi, others: [primaryCell], connectionIsIdle: true),
+            [.assignCID(Self.cell)]
+        )
+    }
+
+    func testClientProbesPathsOfTheSamePriorityTogetherWhenAsked() {
+        let wifi = PathSnapshot(identifier: Self.wifi, state: .routeUnavailable)
+        let cell = PathSnapshot(identifier: Self.cell, state: .routeAvailable, priority: 5)
+        let other = PathSnapshot(identifier: Self.other, state: .routeAvailable, priority: 5)
+        XCTAssertEqual(
+            decideBest(.pathChanged(Self.cell), current: wifi, others: [cell, other]),
+            [.bringUp(Self.cell)]
+        )
+        XCTAssertEqual(
+            decideBest(
+                .pathChanged(Self.other),
+                current: wifi,
+                others: [cell, other],
+                probeSimultaneously: true
+            ),
+            [.bringUp(Self.cell), .bringUp(Self.other)]
+        )
+    }
+
+    // The path the system advises falling back to is moved to even when the current path is fine.
+    func testClientFollowsAFallbackPathUntilItMigrates() {
+        let wifi = PathSnapshot(identifier: Self.wifi, state: .validated, isPrimary: true)
+        let steps: [(state: QUICPathState, expected: [MigrationDecision])] = [
+            (.routeAvailable, [.bringUp(Self.cell)]),
+            (.routeEstablished, [.assignCID(Self.cell)]),
+            (.cidAssigned, [.probe(Self.cell)]),
+            (.probing, []),
+            (.validated, [.migrateTo(Self.cell)]),
+        ]
+        for step in steps {
+            let cell = PathSnapshot(identifier: Self.cell, state: step.state, isFallback: true)
+            XCTAssertEqual(
+                decideBest(.pathChanged(Self.cell), current: wifi, others: [cell]),
+                step.expected,
+                "Fallback path in \(step.state)"
+            )
+        }
+    }
+
+    func testClientIgnoresAnUnusableFallbackPath() {
+        let wifi = PathSnapshot(identifier: Self.wifi, state: .validated, isPrimary: true)
+        let cell = PathSnapshot(identifier: Self.cell, state: .unreachable, isFallback: true)
+        XCTAssertEqual(decideBest(.pathChanged(Self.cell), current: wifi, others: [cell]), [])
+    }
+
+    func testClientPrefersAValidatedPathOverAFallbackWhenTheCurrentPathIsGone() {
+        let lostWifi = PathSnapshot(identifier: Self.wifi, state: .routeUnavailable)
+        let cell = PathSnapshot(identifier: Self.cell, state: .validated, isFallback: true)
+        let other = PathSnapshot(identifier: Self.other, state: .validated, isPrimary: true)
+        XCTAssertEqual(
+            decideBest(.pathChanged(Self.wifi), current: lostWifi, others: [cell, other]),
+            [.migrateTo(Self.other)]
+        )
+    }
+
+    // The client stays on the path the system advised falling back to. The primary path it left is validated and
+    // primary, but is not a reason to go back while the advice stands.
+    func testClientStaysOnAFallbackPathItMovedTo() {
+        let cell = PathSnapshot(identifier: Self.cell, state: .validated, isFallback: true)
+        let wifi = PathSnapshot(identifier: Self.wifi, state: .validated, isPrimary: true)
+        XCTAssertEqual(decideBest(.pathChanged(Self.cell), current: cell, others: [wifi]), [])
+        XCTAssertEqual(decideBest(.pathChanged(Self.wifi), current: cell, others: [wifi]), [])
+    }
+
+    func testClientLeavesAFallbackPathOnceTheAdviceIsWithdrawn() {
+        let cell = PathSnapshot(identifier: Self.cell, state: .validated)
+        let wifi = PathSnapshot(identifier: Self.wifi, state: .validated, isPrimary: true)
+        XCTAssertEqual(decideBest(.pathChanged(Self.cell), current: cell, others: [wifi]), [.migrateTo(Self.wifi)])
+    }
+
+    func testPriorityPolicyFollowsTheMultipathService() {
+        XCTAssertNil(FollowPriorityStrategy(service: .disabled))
+        XCTAssertEqual(
+            FollowPriorityStrategy(service: .handover)?.policy,
+            .init(movesToHigherPriority: true, probesNonPrimaryPaths: false, movesOffLossyPaths: false)
+        )
+        XCTAssertEqual(
+            FollowPriorityStrategy(service: .interactive, probeSimultaneously: true)?.policy,
+            .init(
+                movesToHigherPriority: true,
+                probesNonPrimaryPaths: true,
+                movesOffLossyPaths: true,
+                probeSimultaneously: true
+            )
+        )
+        for service in [Parameters.MultipathServiceType.aggregate, .targetBased, .pureHandover] {
+            XCTAssertEqual(
+                FollowPriorityStrategy(service: service)?.policy,
+                .init(movesToHigherPriority: false, probesNonPrimaryPaths: false, movesOffLossyPaths: false),
+                "\(service)"
+            )
+        }
     }
 
     // MARK: - Server
