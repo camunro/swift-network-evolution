@@ -1,0 +1,22 @@
+name: Main baseline on Linux Swift 6.4
+
+on:
+  push:
+    branches:
+      - ci/main-9d47ca4-swift-log-1.18.0
+
+permissions:
+  contents: read
+
+jobs:
+  benchmarks-linux:
+    # `SWIFT_DETERMINISTIC_HASHING` fixes the hash seed; otherwise retain and release counts vary
+    # from run to run and cannot hold a threshold.
+    name: Benchmarks (Linux)
+    uses: swiftlang/github-workflows/.github/workflows/benchmarks.yml@0.0.19
+    with:
+      name: benchmarks-linux
+      benchmark_package_paths: '["Benchmarks"]'
+      swift_package_arguments: "--disable-sandbox"
+      linux_swift_versions: '["6.4"]'
+      linux_env_vars: '{"SWIFT_DETERMINISTIC_HASHING": "1"}'
